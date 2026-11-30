@@ -320,6 +320,168 @@ func TestRunRejectsRepoEmbeddedSymlinks(t *testing.T) {
 		_, statErr := os.Lstat(dst)
 		assert.ErrorIs(t, statErr, os.ErrNotExist)
 	})
+
+	t.Run("malicious .gitmodules path rejected before submodule update", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			subPath string
+		}{
+			{name: "absolute path", subPath: "/etc/evil"},
+			{name: "root slash", subPath: "/"},
+			{name: "empty path", subPath: ""},
+			{name: "dot path", subPath: "."},
+			{name: "dot slash path", subPath: "./"},
+			{name: "dotgit path", subPath: ".git/modules/evil"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repoDir := initTestGitRepo(t, func(work string) {
+					require.NoError(t, os.MkdirAll(filepath.Join(work, "pkg"), 0755))
+					require.NoError(t, os.WriteFile(filepath.Join(work, "pkg", "cm.yaml"), []byte("kind: ConfigMap\n"), 0644))
+					evilGitmodules := "[submodule \"evil\"]\n\tpath = " + tc.subPath + "\n\turl = https://example.com/org/repo.git\n"
+					require.NoError(t, os.WriteFile(filepath.Join(work, ".gitmodules"), []byte(evilGitmodules), 0644))
+				})
+				dst := filepath.Join(t.TempDir(), "fetched")
+				err := Run([]string{repoDir + ".git/pkg@master", dst}, Options{AllowLocalRepo: true})
+				require.ErrorIs(t, err, fsutil.ErrPathEscapesRoot)
+				assert.Contains(t, err.Error(), "unsafe submodule path in .gitmodules")
+				_, statErr := os.Lstat(dst)
+				assert.ErrorIs(t, statErr, os.ErrNotExist)
+			})
+		}
+	})
+
+	t.Run("nested submodule with malicious .gitmodules URL rejected before recursing", func(t *testing.T) {
+		midRepo := initTestGitRepo(t, func(work string) {
+			require.NoError(t, os.WriteFile(filepath.Join(work, "mid.yaml"), []byte("kind: ConfigMap\n"), 0644))
+			evilGitmodules := "[submodule \"evil\"]\n\tpath = leaf\n\turl = ssh://-oProxyCommand=id/org/repo\n"
+			require.NoError(t, os.WriteFile(filepath.Join(work, ".gitmodules"), []byte(evilGitmodules), 0644))
+		})
+		parentRepo := initTestGitRepoWithSubmodule(t, midRepo, "pkg/mid")
+		dst := filepath.Join(t.TempDir(), "fetched")
+		err := Run([]string{parentRepo + ".git/pkg@master", dst}, Options{AllowLocalRepo: true})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unsafe submodule URL in .gitmodules")
+		_, statErr := os.Lstat(dst)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("nested submodule with absolute .gitmodules path rejected before recursing", func(t *testing.T) {
+		midRepo := initTestGitRepo(t, func(work string) {
+			require.NoError(t, os.WriteFile(filepath.Join(work, "mid.yaml"), []byte("kind: ConfigMap\n"), 0644))
+			evilGitmodules := "[submodule \"evil\"]\n\tpath = /etc/evil\n\turl = https://example.com/org/repo.git\n"
+			require.NoError(t, os.WriteFile(filepath.Join(work, ".gitmodules"), []byte(evilGitmodules), 0644))
+		})
+		parentRepo := initTestGitRepoWithSubmodule(t, midRepo, "pkg/mid")
+		dst := filepath.Join(t.TempDir(), "fetched")
+		err := Run([]string{parentRepo + ".git/pkg@master", dst}, Options{AllowLocalRepo: true})
+		require.ErrorIs(t, err, fsutil.ErrPathEscapesRoot)
+		assert.Contains(t, err.Error(), "unsafe submodule path in .gitmodules")
+		_, statErr := os.Lstat(dst)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("nested submodule containing mode-120000 symlink", func(t *testing.T) {
+		leafRepo := initTestGitRepo(t, func(work string) {
+			require.NoError(t, os.Symlink(canaryFile, filepath.Join(work, "leaf_leak.yaml")))
+		})
+		midRepo := initTestGitRepoWithSubmodule(t, leafRepo, "leaf")
+		parentRepo := initTestGitRepoWithSubmodule(t, midRepo, "pkg/mid")
+		dst := filepath.Join(t.TempDir(), "fetched")
+		err := Run([]string{parentRepo + ".git/pkg@master", dst}, Options{AllowLocalRepo: true})
+		require.ErrorIs(t, err, fsutil.ErrSymlink)
+		_, statErr := os.Lstat(dst)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("benign nested git submodules fetched after per-level validation", func(t *testing.T) {
+		leafRepo := initTestGitRepo(t, func(work string) {
+			require.NoError(t, os.WriteFile(filepath.Join(work, "leaf.yaml"), []byte("kind: ConfigMap\n"), 0644))
+		})
+		midRepo := initTestGitRepoWithSubmodule(t, leafRepo, "leaf")
+		parentRepo := initTestGitRepoWithSubmodule(t, midRepo, "pkg/mid")
+		dst := filepath.Join(t.TempDir(), "fetched")
+		err := Run([]string{parentRepo + ".git/pkg@master", dst}, Options{AllowLocalRepo: true})
+		require.NoError(t, err)
+		got, readErr := os.ReadFile(filepath.Join(dst, "mid", "leaf", "leaf.yaml"))
+		require.NoError(t, readErr)
+		assert.Equal(t, "kind: ConfigMap\n", string(got))
+	})
+}
+
+func TestValidateSubmodulePath(t *testing.T) {
+	for _, valid := range []struct {
+		raw  string
+		want string
+	}{
+		{raw: "pkg/submod", want: "pkg/submod"},
+		{raw: "pkg/submod/", want: "pkg/submod"},
+		{raw: "./pkg/submod", want: "pkg/submod"},
+	} {
+		got, err := validateSubmodulePath(valid.raw)
+		require.NoError(t, err, "raw=%q", valid.raw)
+		assert.Equal(t, valid.want, got)
+	}
+
+	for _, invalid := range []string{
+		"",
+		".",
+		"./",
+		"./.",
+		"/",
+		"/etc/evil",
+		"../outside",
+		"pkg/../outside",
+		`pkg\sub`,
+		"-evil",
+		"pkg/-evil",
+		".git",
+		".git/modules/evil",
+		"pkg/.git",
+		"pkg/.GIT/hooks",
+		"pkg\x00sub",
+	} {
+		_, err := validateSubmodulePath(invalid)
+		require.Error(t, err, "expected error for submodule path %q", invalid)
+	}
+}
+
+func TestUpdateSubmodulesValidatedDefenseInDepth(t *testing.T) {
+	t.Run("rejects mode-120000 .gitmodules before config or submodule update", func(t *testing.T) {
+		repoDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(repoDir, ".gitmodules"), []byte("/etc/passwd"), 0644))
+
+		var calledSubmodule bool
+		stubGit := func(_ string, args ...string) ([]byte, error) {
+			if len(args) > 0 && args[0] == "submodule" {
+				calledSubmodule = true
+			}
+			if len(args) > 0 && args[0] == "ls-files" {
+				return []byte("120000 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\t.gitmodules\x00"), nil
+			}
+			t.Fatalf("unexpected git invocation: %v", args)
+			return nil, nil
+		}
+
+		updated, err := updateSubmodulesValidated(repoDir, stubGit, false, 1)
+		assert.False(t, updated)
+		require.ErrorIs(t, err, fsutil.ErrSymlink)
+		assert.False(t, calledSubmodule)
+	})
+
+	t.Run("rejects .gitmodules beyond maxSubmoduleDepth", func(t *testing.T) {
+		repoDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(repoDir, ".gitmodules"), []byte(""), 0644))
+
+		stubGit := func(_ string, args ...string) ([]byte, error) {
+			t.Fatalf("git should not be called once depth limit is exceeded: %v", args)
+			return nil, nil
+		}
+
+		updated, err := updateSubmodulesValidated(repoDir, stubGit, false, maxSubmoduleDepth+1)
+		assert.False(t, updated)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "nesting depth exceeds maximum")
+	})
 }
 
 func TestRunRejectsDestinationSymlinks(t *testing.T) {

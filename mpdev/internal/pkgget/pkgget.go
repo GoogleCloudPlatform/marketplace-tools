@@ -39,10 +39,11 @@ import (
 )
 
 const (
-	kptFileName    = "Kptfile"
-	kptAPIVersion  = "kpt.dev/v1alpha1"
-	shortHandRef   = "$kpt-set"
-	legacyPathAnno = "config.k8s.io/path"
+	kptFileName       = "Kptfile"
+	kptAPIVersion     = "kpt.dev/v1alpha1"
+	shortHandRef      = "$kpt-set"
+	legacyPathAnno    = "config.k8s.io/path"
+	maxSubmoduleDepth = 10
 )
 
 // Options configures a hardened package fetch invocation.
@@ -598,9 +599,9 @@ func cloneSingleRef(gitProgram, repo, ref, subDir string, allowLocal bool) (stri
 	env := sanitizedGitEnv(allowLocal)
 	cfgArgs := gitConfigArgs(allowLocal)
 
-	runGit := func(args ...string) ([]byte, error) {
+	runGitIn := func(dir string, args ...string) ([]byte, error) {
 		fullArgs := make([]string, 0, len(cfgArgs)+len(args)+2)
-		fullArgs = append(fullArgs, "-C", tmpClone)
+		fullArgs = append(fullArgs, "-C", dir)
 		fullArgs = append(fullArgs, cfgArgs...)
 		fullArgs = append(fullArgs, args...)
 		cmd := exec.Command(gitProgram, fullArgs...)
@@ -612,6 +613,9 @@ func cloneSingleRef(gitProgram, repo, ref, subDir string, allowLocal bool) (stri
 			return nil, fmt.Errorf("git %s failed: %w (%s)", args[0], runErr, strings.TrimSpace(out.String()))
 		}
 		return out.Bytes(), nil
+	}
+	runGit := func(args ...string) ([]byte, error) {
+		return runGitIn(tmpClone, args...)
 	}
 
 	initArgs := make([]string, 0, len(cfgArgs)+3)
@@ -656,13 +660,11 @@ func cloneSingleRef(gitProgram, repo, ref, subDir string, allowLocal bool) (stri
 		return "", "", err
 	}
 
-	if _, statErr := os.Lstat(filepath.Join(tmpClone, ".gitmodules")); statErr == nil {
-		if err := validateGitmodules(tmpClone, runGit, allowLocal); err != nil {
-			return "", "", err
-		}
-		if _, subErr := runGit("submodule", "update", "--init", "--recursive", "--"); subErr != nil {
-			return "", "", subErr
-		}
+	updatedSubmodules, err := updateSubmodulesValidated(tmpClone, runGitIn, allowLocal, 0)
+	if err != nil {
+		return "", "", err
+	}
+	if updatedSubmodules {
 		if err := checkGitIndexNoSymlinks(runGit, subDir, true); err != nil {
 			return "", "", err
 		}
@@ -744,7 +746,7 @@ func isIndexEntryRelevant(entryPath, targetSub string) bool {
 }
 
 func gitConfigArgs(allowLocal bool) []string {
-	args := []string{"-c", "core.symlinks=false"}
+	args := []string{"-c", "core.symlinks=false", "-c", "submodule.recurse=false"}
 	if allowLocal {
 		args = append(args, "-c", "protocol.file.allow=always")
 	} else {
@@ -1095,19 +1097,177 @@ func validateUnescapedHostOrUser(label, raw string) error {
 	return rejectLeadingHyphen(label, unescaped)
 }
 
-func validateGitmodules(tmpClone string, runGit func(args ...string) ([]byte, error), allowLocal bool) error {
+func updateSubmodulesValidated(
+	repoDir string,
+	runGitIn func(dir string, args ...string) ([]byte, error),
+	allowLocal bool,
+	depth int,
+) (bool, error) {
+	realRepo, err := fsutil.CanonicalDir(repoDir)
+	if err != nil {
+		return false, err
+	}
+	if _, statErr := os.Lstat(filepath.Join(realRepo, ".gitmodules")); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, statErr
+	}
+	if depth > maxSubmoduleDepth {
+		return false, fmt.Errorf("submodule nesting depth exceeds maximum (%d)", maxSubmoduleDepth)
+	}
+
+	runRepoGit := func(args ...string) ([]byte, error) {
+		return runGitIn(realRepo, args...)
+	}
+	// Reject a git mode-120000 symlink .gitmodules (checked out as a regular
+	// file under core.symlinks=false) before reading or parsing it.
+	if err := checkGitIndexNoSymlinks(runRepoGit, ".gitmodules", false); err != nil {
+		return false, err
+	}
+
+	configuredPaths, err := validateGitmodules(realRepo, runRepoGit, allowLocal)
+	if err != nil {
+		return false, err
+	}
+	for _, subPath := range configuredPaths {
+		if err := checkGitIndexNoSymlinks(runRepoGit, subPath, false); err != nil {
+			return false, err
+		}
+	}
+
+	// Update only direct submodules (never --recursive) so each newly
+	// checked-out submodule's .gitmodules is validated before recursing.
+	if _, subErr := runRepoGit("submodule", "update", "--init", "--"); subErr != nil {
+		return false, subErr
+	}
+
+	gitlinkPaths, err := listGitlinkPaths(runRepoGit)
+	if err != nil {
+		return false, err
+	}
+
+	seen := make(map[string]struct{}, len(configuredPaths)+len(gitlinkPaths))
+	candidates := make([]string, 0, len(configuredPaths)+len(gitlinkPaths))
+	for _, group := range [][]string{configuredPaths, gitlinkPaths} {
+		for _, rawPath := range group {
+			cleanPath, pathErr := validateSubmodulePath(rawPath)
+			if pathErr != nil {
+				return false, fmt.Errorf("unsafe submodule path %q: %w", rawPath, pathErr)
+			}
+			if _, dup := seen[cleanPath]; dup {
+				continue
+			}
+			seen[cleanPath] = struct{}{}
+			candidates = append(candidates, cleanPath)
+		}
+	}
+
+	for _, subRel := range candidates {
+		subAbs, pathErr := fsutil.ValidateContainedRelPath(realRepo, subRel)
+		if pathErr != nil {
+			return false, fmt.Errorf("validating submodule directory %q: %w", subRel, pathErr)
+		}
+		subInfo, statErr := os.Lstat(subAbs)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				continue
+			}
+			return false, statErr
+		}
+		if !subInfo.IsDir() {
+			continue
+		}
+		dotGitInfo, dotGitErr := os.Lstat(filepath.Join(subAbs, ".git"))
+		if dotGitErr != nil {
+			if errors.Is(dotGitErr, os.ErrNotExist) {
+				// Skip uninitialized gitlink placeholder directories so
+				// git -C does not walk up to the parent repository.
+				continue
+			}
+			return false, dotGitErr
+		}
+		if dotGitInfo.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("submodule %q .git: %w", subRel, fsutil.ErrSymlink)
+		}
+		if !dotGitInfo.Mode().IsRegular() && !dotGitInfo.IsDir() {
+			return false, fmt.Errorf("submodule %q .git (mode %s): %w", subRel, dotGitInfo.Mode(), fsutil.ErrSpecialFile)
+		}
+		if _, recErr := updateSubmodulesValidated(subAbs, runGitIn, allowLocal, depth+1); recErr != nil {
+			return false, recErr
+		}
+	}
+	return true, nil
+}
+
+func listGitlinkPaths(runGit func(args ...string) ([]byte, error)) ([]string, error) {
+	out, err := runGit("ls-files", "-s", "-z")
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, rawRec := range bytes.Split(out, []byte{0}) {
+		if len(rawRec) == 0 {
+			continue
+		}
+		rec := string(rawRec)
+		tabIdx := strings.IndexByte(rec, '\t')
+		if tabIdx <= 0 {
+			return nil, fmt.Errorf("malformed git ls-files record %q", rec)
+		}
+		fields := strings.Fields(rec[:tabIdx])
+		if len(fields) == 0 {
+			return nil, fmt.Errorf("missing mode in git ls-files record %q", rec)
+		}
+		if fields[0] == "160000" {
+			paths = append(paths, rec[tabIdx+1:])
+		}
+	}
+	return paths, nil
+}
+
+func validateSubmodulePath(rawPath string) (string, error) {
+	if rawPath == "" {
+		return "", fmt.Errorf("submodule path must not be empty: %w", fsutil.ErrPathEscapesRoot)
+	}
+	if err := validateSafeChars("submodule path", rawPath); err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(rawPath, "/") || filepath.IsAbs(rawPath) {
+		return "", fmt.Errorf("submodule path %q must not be absolute: %w", rawPath, fsutil.ErrPathEscapesRoot)
+	}
+	if rawPath == "." {
+		return "", fmt.Errorf("submodule path %q must not be '.': %w", rawPath, fsutil.ErrPathEscapesRoot)
+	}
+	cleaned, err := validateAndCleanSubDir(rawPath)
+	if err != nil {
+		return "", err
+	}
+	if cleaned == "" || cleaned == "." || cleaned == "/" {
+		return "", fmt.Errorf("submodule path %q must not be empty or '.': %w", rawPath, fsutil.ErrPathEscapesRoot)
+	}
+	for _, seg := range strings.Split(cleaned, "/") {
+		if strings.EqualFold(seg, ".git") {
+			return "", fmt.Errorf("submodule path %q must not contain '.git' segment: %w", rawPath, fsutil.ErrPathEscapesRoot)
+		}
+	}
+	return cleaned, nil
+}
+
+func validateGitmodules(tmpClone string, runGit func(args ...string) ([]byte, error), allowLocal bool) ([]string, error) {
 	realClone, err := fsutil.CanonicalDir(tmpClone)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, _, err := fsutil.ReadRegularFileNoFollow(realClone, ".gitmodules"); err != nil {
-		return fmt.Errorf("validating .gitmodules: %w", err)
+		return nil, fmt.Errorf("validating .gitmodules: %w", err)
 	}
 	gmPath := filepath.Join(realClone, ".gitmodules")
 	out, err := runGit("config", "--file", gmPath, "--null", "--list")
 	if err != nil {
-		return fmt.Errorf("inspecting .gitmodules: %w", err)
+		return nil, fmt.Errorf("inspecting .gitmodules: %w", err)
 	}
+	var submodulePaths []string
 	for _, entry := range bytes.Split(out, []byte{0}) {
 		if len(entry) == 0 {
 			continue
@@ -1115,25 +1275,29 @@ func validateGitmodules(tmpClone string, runGit func(args ...string) ([]byte, er
 		kv := string(entry)
 		key, val, ok := strings.Cut(kv, "\n")
 		if !ok {
-			return fmt.Errorf("malformed .gitmodules config entry %q", kv)
+			return nil, fmt.Errorf("malformed .gitmodules config entry %q", kv)
 		}
 		keyLower := strings.ToLower(key)
 		switch {
 		case strings.HasSuffix(keyLower, ".url"):
 			if err := ValidateRepoURI(val, allowLocal); err != nil {
-				return fmt.Errorf("unsafe submodule URL in .gitmodules (%s): %w", key, err)
+				return nil, fmt.Errorf("unsafe submodule URL in .gitmodules (%s): %w", key, err)
 			}
 		case strings.HasSuffix(keyLower, ".path"):
-			if _, err := validateAndCleanSubDir(val); err != nil {
-				return fmt.Errorf("unsafe submodule path in .gitmodules (%s): %w", key, err)
+			cleanedPath, err := validateSubmodulePath(val)
+			if err != nil {
+				return nil, fmt.Errorf("unsafe submodule path in .gitmodules (%s): %w", key, err)
+			}
+			if strings.HasPrefix(keyLower, "submodule.") {
+				submodulePaths = append(submodulePaths, cleanedPath)
 			}
 		case strings.HasSuffix(keyLower, ".update"):
 			if strings.HasPrefix(strings.TrimSpace(val), "!") {
-				return fmt.Errorf("unsafe submodule update command in .gitmodules (%s)", key)
+				return nil, fmt.Errorf("unsafe submodule update command in .gitmodules (%s)", key)
 			}
 		}
 	}
-	return nil
+	return submodulePaths, nil
 }
 
 func rejectTraversalSegments(p string) error {
