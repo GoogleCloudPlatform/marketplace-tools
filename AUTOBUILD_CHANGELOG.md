@@ -1,0 +1,1 @@
+- 2026-12-21 17:29 UTC: Rebuild the mpdev image to pick up Debian DSA-6714-1 (shadow 1:4.17.5-0+deb13u1, CVE-2026-150246)
